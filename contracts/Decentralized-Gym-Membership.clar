@@ -182,3 +182,92 @@
 (map-set membership-prices "basic" u1000000)
 (map-set membership-prices "premium" u2000000)
 (map-set membership-prices "vip" u5000000)
+
+
+(define-map loyalty-points uint {
+    total-points: uint,
+    last-visit-height: uint,
+    current-streak: uint,
+    max-streak: uint,
+    total-visits: uint
+})
+
+(define-map redemption-rates (string-ascii 20) uint)
+
+(define-constant err-insufficient-points (err u106))
+(define-constant err-invalid-redemption (err u107))
+(define-constant err-visit-too-recent (err u108))
+
+(define-read-only (get-member-points (token-id uint))
+    (default-to 
+        {total-points: u0, last-visit-height: u0, current-streak: u0, max-streak: u0, total-visits: u0}
+        (map-get? loyalty-points token-id)
+    )
+)
+
+(define-read-only (get-redemption-cost (reward-type (string-ascii 20)))
+    (map-get? redemption-rates reward-type)
+)
+
+(define-public (gym-check-in (token-id uint))
+    (let 
+        (
+            (membership-info (unwrap! (map-get? membership-data token-id) err-membership-not-found))
+            (current-points (get-member-points token-id))
+            (blocks-since-visit (- stacks-block-height (get last-visit-height current-points)))
+            (base-points u10)
+            (streak-bonus (if (and (> blocks-since-visit u0) (<= blocks-since-visit u1440)) 
+                              (+ u5 (/ (get current-streak current-points) u5)) u0))
+            (new-streak (if (<= blocks-since-visit u1440) 
+                           (+ (get current-streak current-points) u1) u1))
+            (milestone-bonus (if (is-eq (mod (+ (get total-visits current-points) u1) u10) u0) u25 u0))
+            (total-earned (+ base-points streak-bonus milestone-bonus))
+        )
+        (asserts! (is-eq tx-sender (get owner membership-info)) err-not-token-owner)
+        (asserts! (is-membership-active token-id) err-membership-expired)
+        (asserts! (> blocks-since-visit u10) err-visit-too-recent)
+        (map-set loyalty-points token-id {
+            total-points: (+ (get total-points current-points) total-earned),
+            last-visit-height: stacks-block-height,
+            current-streak: new-streak,
+            max-streak: (if (> new-streak (get max-streak current-points)) new-streak (get max-streak current-points)),
+            total-visits: (+ (get total-visits current-points) u1)
+        })
+        (ok {points-earned: total-earned, new-total: (+ (get total-points current-points) total-earned)})
+    )
+)
+
+(define-public (redeem-points (token-id uint) (reward-type (string-ascii 20)))
+    (let 
+        (
+            (membership-info (unwrap! (map-get? membership-data token-id) err-membership-not-found))
+            (current-points (get-member-points token-id))
+            (cost (unwrap! (map-get? redemption-rates reward-type) err-invalid-redemption))
+            (new-expiry (+ (get expiry-height membership-info) 
+                          (if (is-eq reward-type "extend-week") u1008
+                              (if (is-eq reward-type "extend-month") u4320 u0))))
+        )
+        (asserts! (is-eq tx-sender (get owner membership-info)) err-not-token-owner)
+        (asserts! (>= (get total-points current-points) cost) err-insufficient-points)
+        (map-set loyalty-points token-id
+            (merge current-points {total-points: (- (get total-points current-points) cost)})
+        )
+        (if (> new-expiry (get expiry-height membership-info))
+            (map-set membership-data token-id (merge membership-info {expiry-height: new-expiry}))
+            true
+        )
+        (ok true)
+    )
+)
+
+(define-public (set-redemption-rate (reward-type (string-ascii 20)) (points-cost uint))
+    (begin
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (map-set redemption-rates reward-type points-cost)
+        (ok true)
+    )
+)
+
+(map-set redemption-rates "extend-week" u100)
+(map-set redemption-rates "extend-month" u350)
+(map-set redemption-rates "guest-pass" u150)
