@@ -271,3 +271,127 @@
 (map-set redemption-rates "extend-week" u100)
 (map-set redemption-rates "extend-month" u350)
 (map-set redemption-rates "guest-pass" u150)
+
+
+(define-map sponsorship-pools uint {
+    name: (string-ascii 30),
+    balance: uint,
+    approvers: (list 5 principal),
+    approval-threshold: uint,
+    total-distributed: uint,
+    is-active: bool
+})
+
+(define-map pending-distributions uint {
+    pool-id: uint,
+    recipient: principal,
+    membership-type: (string-ascii 20),
+    duration-blocks: uint,
+    approvals: (list 5 principal),
+    approval-count: uint,
+    executed: bool
+})
+
+(define-data-var last-pool-id uint u0)
+(define-data-var last-distribution-id uint u0)
+
+(define-constant err-unauthorized-approver (err u109))
+(define-constant err-pool-not-found (err u110))
+(define-constant err-already-approved (err u111))
+(define-constant err-insufficient-pool-balance (err u112))
+(define-constant err-threshold-not-met (err u113))
+
+(define-read-only (get-pool-info (pool-id uint))
+    (map-get? sponsorship-pools pool-id)
+)
+
+(define-read-only (get-distribution-status (distribution-id uint))
+    (map-get? pending-distributions distribution-id)
+)
+
+(define-public (create-sponsorship-pool (name (string-ascii 30)) (approvers (list 5 principal)) (threshold uint))
+    (let ((pool-id (+ (var-get last-pool-id) u1)))
+        (asserts! (is-eq tx-sender (var-get contract-owner)) err-owner-only)
+        (map-set sponsorship-pools pool-id {
+            name: name,
+            balance: u0,
+            approvers: approvers,
+            approval-threshold: threshold,
+            total-distributed: u0,
+            is-active: true
+        })
+        (var-set last-pool-id pool-id)
+        (ok pool-id)
+    )
+)
+
+(define-public (fund-pool (pool-id uint) (amount uint))
+    (let ((pool (unwrap! (map-get? sponsorship-pools pool-id) err-pool-not-found)))
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (map-set sponsorship-pools pool-id (merge pool {balance: (+ (get balance pool) amount)}))
+        (ok true)
+    )
+)
+
+(define-public (propose-distribution (pool-id uint) (recipient principal) (membership-type (string-ascii 20)) (duration-blocks uint))
+    (let (
+        (pool (unwrap! (map-get? sponsorship-pools pool-id) err-pool-not-found))
+        (distribution-id (+ (var-get last-distribution-id) u1))
+    )
+        (asserts! (is-some (index-of? (get approvers pool) tx-sender)) err-unauthorized-approver)
+        (map-set pending-distributions distribution-id {
+            pool-id: pool-id,
+            recipient: recipient,
+            membership-type: membership-type,
+            duration-blocks: duration-blocks,
+            approvals: (list tx-sender),
+            approval-count: u1,
+            executed: false
+        })
+        (var-set last-distribution-id distribution-id)
+        (ok distribution-id)
+    )
+)
+
+(define-public (approve-distribution (distribution-id uint))
+    (let (
+        (dist (unwrap! (map-get? pending-distributions distribution-id) err-membership-not-found))
+        (pool (unwrap! (map-get? sponsorship-pools (get pool-id dist)) err-pool-not-found))
+    )
+        (asserts! (is-some (index-of? (get approvers pool) tx-sender)) err-unauthorized-approver)
+        (asserts! (is-none (index-of? (get approvals dist) tx-sender)) err-already-approved)
+        (map-set pending-distributions distribution-id (merge dist {
+            approvals: (unwrap-panic (as-max-len? (append (get approvals dist) tx-sender) u5)),
+            approval-count: (+ (get approval-count dist) u1)
+        }))
+        (ok true)
+    )
+)
+
+(define-public (execute-distribution (distribution-id uint))
+    (let (
+        (dist (unwrap! (map-get? pending-distributions distribution-id) err-membership-not-found))
+        (pool (unwrap! (map-get? sponsorship-pools (get pool-id dist)) err-pool-not-found))
+        (price (unwrap! (map-get? membership-prices (get membership-type dist)) err-invalid-membership-type))
+        (token-id (+ (var-get last-token-id) u1))
+        (expiry-height (+ stacks-block-height (get duration-blocks dist)))
+    )
+        (asserts! (>= (get approval-count dist) (get approval-threshold pool)) err-threshold-not-met)
+        (asserts! (>= (get balance pool) price) err-insufficient-pool-balance)
+        (asserts! (not (get executed dist)) err-membership-not-found)
+        (try! (as-contract (nft-mint? gym-membership token-id (get recipient dist))))
+        (map-set membership-data token-id {
+            owner: (get recipient dist),
+            expiry-height: expiry-height,
+            membership-type: (get membership-type dist),
+            is-active: true
+        })
+        (map-set sponsorship-pools (get pool-id dist) (merge pool {
+            balance: (- (get balance pool) price),
+            total-distributed: (+ (get total-distributed pool) u1)
+        }))
+        (map-set pending-distributions distribution-id (merge dist {executed: true}))
+        (var-set last-token-id token-id)
+        (ok token-id)
+    )
+)
