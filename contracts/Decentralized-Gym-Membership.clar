@@ -395,3 +395,68 @@
         (ok token-id)
     )
 )
+
+(define-map referral-stats uint {
+    total-referrals: uint,
+    total-earned: uint,
+    active-referrals: uint
+})
+
+(define-map referral-history {referrer: uint, referee: uint} {
+    purchase-height: uint,
+    reward-amount: uint,
+    membership-type: (string-ascii 20)
+})
+
+(define-constant referral-reward-percentage u10)
+(define-constant err-self-referral (err u114))
+(define-constant err-invalid-referrer (err u115))
+
+(define-read-only (get-referral-stats (token-id uint))
+    (default-to 
+        {total-referrals: u0, total-earned: u0, active-referrals: u0}
+        (map-get? referral-stats token-id)
+    )
+)
+
+(define-read-only (get-referral-history (referrer-id uint) (referee-id uint))
+    (map-get? referral-history {referrer: referrer-id, referee: referee-id})
+)
+
+(define-public (purchase-with-referral (membership-type (string-ascii 20)) (duration-blocks uint) (referrer-token-id uint))
+    (let 
+        (
+            (token-id (+ (var-get last-token-id) u1))
+            (expiry-height (+ stacks-block-height duration-blocks))
+            (price (unwrap! (map-get? membership-prices membership-type) err-invalid-membership-type))
+            (referrer-info (unwrap! (map-get? membership-data referrer-token-id) err-invalid-referrer))
+            (referrer-owner (get owner referrer-info))
+            (reward-amount (/ (* price referral-reward-percentage) u100))
+            (gym-payment (- price reward-amount))
+            (current-stats (get-referral-stats referrer-token-id))
+        )
+        (asserts! (is-membership-active referrer-token-id) err-invalid-referrer)
+        (asserts! (not (is-eq tx-sender referrer-owner)) err-self-referral)
+        (try! (stx-transfer? gym-payment tx-sender (var-get contract-owner)))
+        (try! (stx-transfer? reward-amount tx-sender referrer-owner))
+        (try! (nft-mint? gym-membership token-id tx-sender))
+        (map-set membership-data token-id {
+            owner: tx-sender,
+            expiry-height: expiry-height,
+            membership-type: membership-type,
+            is-active: true
+        })
+        (map-set referral-stats referrer-token-id {
+            total-referrals: (+ (get total-referrals current-stats) u1),
+            total-earned: (+ (get total-earned current-stats) reward-amount),
+            active-referrals: (+ (get active-referrals current-stats) u1)
+        })
+        (map-set referral-history {referrer: referrer-token-id, referee: token-id} {
+            purchase-height: stacks-block-height,
+            reward-amount: reward-amount,
+            membership-type: membership-type
+        })
+        (var-set last-token-id token-id)
+        (ok {new-token-id: token-id, referrer-rewarded: reward-amount})
+    )
+)
